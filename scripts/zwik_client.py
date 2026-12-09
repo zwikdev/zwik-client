@@ -25,10 +25,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from logging.handlers import RotatingFileHandler
+from logging.handlers import MemoryHandler, RotatingFileHandler
 from typing import Optional
 
-__version__ = "5.19"
+__version__ = "5.20"
 min_supported_conda_version = "4.5.4"
 max_supported_conda_version = "24.3.0"
 min_supported_bootstrap_version = 7
@@ -97,9 +97,16 @@ class UrlNotFoundError(OSError):
 
 
 class ZwikSettings:
-    def __init__(self):
+    def __init__(self, args=None):
         self._initialized = False
+        self._args = args
         self._overrides = {}
+        # Defaults that depend on other settings, evaluated when accessed so
+        #  they reflect changes made by the settings hook
+        self._dynamic_defaults = {
+            "environment_path": self._default_environment_path,
+            "log_dir": self._default_log_dir,
+        }
         # noinspection PyDictCreation
         self._defaults = {}
         self._defaults["website_url"] = os.environ.get(
@@ -119,10 +126,8 @@ class ZwikSettings:
         )
         self._defaults["default_channels"] = ["conda-forge"]
         self._defaults["bootstrap_version"] = os.environ.get("ZWIK_BOOT_VERSION")
-        self._defaults["bootstrap_script"] = os.environ.get(
-            "ZWIK_BOOT_SCRIPT",
-            "./zwik_environment",
-        )
+        self._defaults["bootstrap_script"] = os.environ.get("ZWIK_BOOT_SCRIPT")
+        self._defaults["log_file_name"] = "zwik.log"
 
         if "ZWIK_CLIENT_URL" in os.environ:
             self.client_url = os.environ["ZWIK_CLIENT_URL"]
@@ -141,14 +146,44 @@ class ZwikSettings:
 
         self._initialized = True
 
+    @property
+    def args(self):
+        """Parsed command-line arguments (None if not available)"""
+        return self._args
+
+    def _get_arg(self, name):
+        return getattr(self._args, name, None)
+
+    def _default_environment_path(self):
+        path = self._get_arg("environment") or os.environ.get("ZWIK_ENVIRONMENT_PATH")
+        if not path and self.bootstrap_script:
+            path = os.path.join(
+                os.path.dirname(self.bootstrap_script),
+                ".zwik",
+                "zwik_environment.yaml",
+            )
+        return path
+
+    def _default_log_dir(self):
+        log_dir = self._get_arg("log_dir")
+        env_without_yaml = self._get_arg("single_package") or self._get_arg("prefix")
+        if not log_dir and self.bootstrap_script and not env_without_yaml:
+            environment_path = self.environment_path
+            if environment_path:
+                log_dir = os.path.join(os.path.dirname(environment_path), "logs")
+        return log_dir
+
     def __getattr__(self, item):
-        return self._overrides.get(
-            item,
-            self._defaults[item],
-        )
+        if item in self._overrides:
+            return self._overrides[item]
+        if item in self._dynamic_defaults:
+            return self._dynamic_defaults[item]()
+        return self._defaults[item]
 
     def __setattr__(self, key, value):
-        if not key.startswith("_") and key in self._defaults:
+        if not key.startswith("_") and (
+            key in self._defaults or key in self._dynamic_defaults
+        ):
             if self._initialized:
                 log.debug("Setting '%s' is overrriden to: %s", key, value)
             else:
@@ -178,6 +213,10 @@ class ZwikSettings:
                 hash_md5.hexdigest()[:6],
             )
         return "pkg_zwik"
+
+    @property
+    def bootstrap_script_name(self):
+        return os.path.basename(self.bootstrap_script or "zwik_environment")
 
     def run_hook(self):
         # noinspection PyBroadException
@@ -845,7 +884,9 @@ class ZwikEnvironment(object):
             else:
                 raise CondaError(
                     "env_data could not be loaded, "
-                    "check if zwik_environment.yaml is defined."
+                    "check if the environment file ({}) is defined.".format(
+                        self.yaml_path
+                    )
                 )
 
             self._yaml_hash = hash_md5.hexdigest()
@@ -1038,9 +1079,7 @@ class ZwikEnvironment(object):
             if not check_installation(self.settings, False):
                 log.error(
                     "Try to continue, but to solve the issue, run:\n\n %s --fix\n",
-                    os.path.basename(
-                        os.environ.get("ZWIK_BOOT_SCRIPT", "zwik_environment")
-                    ),
+                    self.settings.bootstrap_script_name,
                 )
                 if self.wait:
                     do_wait(5)
@@ -1218,7 +1257,7 @@ class ZwikEnvironment(object):
                 f"To continue using this package, "
                 f"you must explicitly allow it by adding "
                 f"the 'allow_unsafe' section to your "
-                f"zwik_environment.yaml file.\n\n"
+                f"{os.path.basename(self.yaml_path or 'environment yaml')} file.\n\n"
                 f"Example:\n\n"
                 f"dependencies:\n"
                 f"- {pkg_name}\n\n"
@@ -1798,7 +1837,7 @@ def check_installation(zwik_settings: ZwikSettings, fix: bool = False):
 
     try:
         bootstrap_version_as_int = int(zwik_settings.bootstrap_version)
-    except ValueError:
+    except (TypeError, ValueError):
         bootstrap_version_as_int = 0
 
     if bootstrap_version_as_int < min_supported_bootstrap_version:
@@ -1806,7 +1845,7 @@ def check_installation(zwik_settings: ZwikSettings, fix: bool = False):
             'REMARK: the client script "%s" is outdated,'
             " get the latest version from %s"
             " for the best user experience",
-            zwik_settings.bootstrap_script,
+            zwik_settings.bootstrap_script or zwik_settings.bootstrap_script_name,
             zwik_settings.website_url,
         )
 
@@ -2037,7 +2076,9 @@ def get_hooks_module():
     return module
 
 
-def configure_logging(log_dir, log_level):
+def configure_logging(log_level):
+    """Configure console logging and buffer all records in memory until the
+    log file location is known (see attach_log_file)."""
     custom_formatter = CustomFormatter(
         fmt="%(asctime)s %(message)s", datefmt="%H:%M:%S"
     )
@@ -2046,28 +2087,48 @@ def configure_logging(log_dir, log_level):
     std_out_handler.setFormatter(custom_formatter)
     logging.root.addHandler(std_out_handler)
 
-    if log_dir:
-        if not os.path.isdir(log_dir):
-            os.makedirs(log_dir)
-        log_file_handler = RotatingFileHandler(
-            filename=os.path.join(log_dir, "zwik.log"),
-            maxBytes=1024 * 1024,  # 1 MB
-            backupCount=10,
-            encoding="utf-8",
-        )
-
-        custom_formatter = CustomFormatter(
-            fmt="%(asctime)s [%(levelname)s] %(name)s: %(message)s"
-        )
-
-        log_file_handler.setFormatter(custom_formatter)
-        log_file_handler.setLevel(logging.DEBUG)
-        logging.root.addHandler(log_file_handler)
+    # flushLevel above CRITICAL: only flush when the log file is attached
+    log_buffer = MemoryHandler(capacity=10000, flushLevel=logging.CRITICAL + 1)
+    log_buffer.setLevel(logging.DEBUG)
+    logging.root.addHandler(log_buffer)
 
     logging.root.setLevel(logging.DEBUG)
     logging.getLogger("conda.core.link").setLevel(log_level + 10)
     logging.getLogger("conda.conda_libmamba_solver.solver").setLevel(log_level + 10)
     logging.getLogger("conda.gateways").setLevel(log_level + 10)
+    return log_buffer
+
+
+def attach_log_file(log_buffer, zwik_settings=None):
+    """Write the buffered log records to the log file defined by the settings
+    (if any) and continue logging to that file."""
+    if log_buffer not in logging.root.handlers:
+        return
+
+    try:
+        log_dir = zwik_settings.log_dir if zwik_settings else None
+        if log_dir:
+            if not os.path.isdir(log_dir):
+                os.makedirs(log_dir)
+            log_file_handler = RotatingFileHandler(
+                filename=os.path.join(log_dir, zwik_settings.log_file_name),
+                maxBytes=1024 * 1024,  # 1 MB
+                backupCount=10,
+                encoding="utf-8",
+            )
+
+            custom_formatter = CustomFormatter(
+                fmt="%(asctime)s [%(levelname)s] %(name)s: %(message)s"
+            )
+
+            log_file_handler.setFormatter(custom_formatter)
+            log_file_handler.setLevel(logging.DEBUG)
+            logging.root.addHandler(log_file_handler)
+            log_buffer.setTarget(log_file_handler)
+            log_buffer.flush()
+    finally:
+        logging.root.removeHandler(log_buffer)
+        log_buffer.close()
 
 
 def write_env_file(orig_env_file):
@@ -2268,12 +2329,6 @@ def main(argv=None):
 
     args = parser.parse_args(argv)
 
-    if args.help:
-        # noinspection PyProtectedMember
-        parser._action_groups.remove(advanced)
-        parser.print_help()
-        parser.exit()
-
     if args.write_env_file:
         write_env_file(args.write_env_file)
 
@@ -2292,32 +2347,38 @@ def main(argv=None):
     # make log level available for scripts inside environment
     os.environ["ZWIK_LOG_LEVEL"] = str(log_level)
 
-    log_dir = args.log_dir
-    boot_script = os.environ.get("ZWIK_BOOT_SCRIPT")
-    environment_location = args.environment or os.environ.get("ZWIK_ENVIRONMENT_PATH")
+    # Settings are loaded before determining the environment and log locations
+    #  so the settings hook can override them, meanwhile log records are
+    #  buffered to make sure they end up in the log file as well
+    log_buffer = configure_logging(log_level)
+    if not args.help:
+        log.info("Zwik client v%s (https://zwikdev.github.io)", __version__)
 
-    if boot_script:
-        boot_dir = os.path.dirname(boot_script)
-        if not environment_location:
-            environment_location = os.path.join(
-                boot_dir,
-                ".zwik",
-                "zwik_environment.yaml",
-            )
-        if not log_dir and not env_without_yaml:
-            log_dir = os.path.join(
-                os.path.dirname(environment_location),
-                "logs",
-            )
+    zwik_settings = None
+    try:
+        apply_workarounds()
 
-    configure_logging(log_dir, log_level)
+        zwik_settings = ZwikSettings(args=args)
+        hook_found = zwik_settings.run_hook() is not False
+    except BaseException:
+        # Keep the log records of the failure in the log file (if possible)
+        attach_log_file(log_buffer, zwik_settings)
+        raise
 
-    log.info("Zwik client v%s (https://zwikdev.github.io)", __version__)
+    parser.prog = zwik_settings.bootstrap_script_name
+    parser.usage = parser.prog
+    if args.help:
+        # noinspection PyProtectedMember
+        parser._action_groups.remove(advanced)
+        parser.print_help()
+        parser.exit()
 
-    apply_workarounds()
+    attach_log_file(log_buffer, zwik_settings)
 
-    zwik_settings = ZwikSettings()
-    if zwik_settings.run_hook() is False and not args.fix:
+    boot_script = zwik_settings.bootstrap_script
+    environment_location = zwik_settings.environment_path
+
+    if not hook_found and not args.fix:
         log.warning(
             "No settings hook found, client might misbehave!"
             " Try running with --fix to solve the issue."
