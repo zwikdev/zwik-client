@@ -70,11 +70,11 @@ if ! [ -f "$ZWIK_CLIENT_SCRIPT" ]; then
   zwik_settings_dst=$(mktemp)
   zwik_script_url="${ZWIK_URL}/install-data/zwik_client.py"
   zwik_settings_url="${ZWIK_URL}/install-data/zwik_client_settings.py"
-  [ ! -z "$ZWIK_CLIENT_URL" ] && zwik_script_url="$ZWIK_CLIENT_URL" && zwik_settings_url=${$ZWIK_CLIENT_URL%.py}"_settings.py"
+  [ ! -z "$ZWIK_CLIENT_URL" ] && zwik_script_url="$ZWIK_CLIENT_URL" && zwik_settings_url="${ZWIK_CLIENT_URL%.py}_settings.py"
   curl -f -# "${zwik_settings_url}" -o "${zwik_settings_dst}" || wget -nv "${zwik_settings_url}" -O "${zwik_settings_dst}"
   curl -f -# "${zwik_script_url}" -o "${zwik_script_dst}" || wget -nv "${zwik_script_url}" -O "${zwik_script_dst}"
 
-  mv "${zwik_settings_dst}" ${ZWIK_CLIENT_SCRIPT%.py}"_settings.py"
+  mv "${zwik_settings_dst}" "${ZWIK_CLIENT_SCRIPT%.py}_settings.py"
   mv "${zwik_script_dst}" "$ZWIK_CLIENT_SCRIPT"
 else
   echo "Zwik client already installed!"
