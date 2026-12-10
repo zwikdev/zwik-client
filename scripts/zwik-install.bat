@@ -90,7 +90,7 @@ curl -f -# "%zwik_script_url%" -o "%TEMP%\zwik-tmp.py" || powershell -Command "$
 
 :MOVE_FILES
 ENDLOCAL
-for %%F in (%ZWIK_CLIENT_SCRIPT%) do set client_name=%%~nxF
+for %%F in ("%ZWIK_CLIENT_SCRIPT%") do set "client_name=%%~nxF"
 move "%TEMP%\zwik-tmp-settings.py" "%ZWIK_ROOT%\%client_name:.py=_settings.py%"
 move "%TEMP%\zwik-tmp.py" "%ZWIK_CLIENT_SCRIPT%"
 
